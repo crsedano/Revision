@@ -360,30 +360,82 @@ async def _poll_for_token(page: Page, timeout_ms: int) -> Optional[str]:
 
 
 async def _try_click_turnstile(page: Page, frame) -> None:
-    try:
-        fl = page.frame_locator("iframe[src*='challenges.cloudflare.com']")
-        for sel in [".ctp-checkbox-label", ".cb-lb", "label", "body"]:
-            try:
-                await fl.locator(sel).click(timeout=3000)
-                logger.info("Turnstile click via frame_locator: %s", sel)
-                await page.wait_for_timeout(4000)
-                return
-            except Exception:
-                pass
-    except Exception:
-        pass
+    import random
 
+    async def _human_click(x: float, y: float) -> None:
+        """Move mouse naturally toward target, then click."""
+        cx, cy = x - 80 + random.uniform(-20, 20), y - 30 + random.uniform(-10, 10)
+        await page.mouse.move(cx, cy)
+        await page.wait_for_timeout(random.randint(100, 250))
+        await page.mouse.move(x + random.uniform(-3, 3), y + random.uniform(-3, 3))
+        await page.wait_for_timeout(random.randint(50, 120))
+        await page.mouse.click(x, y)
+
+    # Buscar el iframe Turnstile con múltiples selectores de src
+    iframe_selectors = [
+        "iframe[src*='challenges.cloudflare.com']",
+        "iframe[src*='cloudflare.com/cdn-cgi/challenge-platform']",
+        "iframe[title*='Widget containing a Cloudflare']",
+        "iframe[title*='turnstile']",
+    ]
+    iframe_el = None
+    for sel in iframe_selectors:
+        try:
+            iframe_el = await page.query_selector(sel)
+            if iframe_el:
+                break
+        except Exception:
+            pass
+
+    # Click dentro del iframe via frame_locator
+    if iframe_el:
+        try:
+            fl = page.frame_locator(iframe_selectors[0])
+            for sel in [".ctp-checkbox-label", ".cb-lb", "input[type='checkbox']", "label", "body"]:
+                try:
+                    loc = fl.locator(sel)
+                    bbox = await loc.bounding_box(timeout=3000)
+                    if bbox:
+                        abs_bbox = await iframe_el.bounding_box()
+                        if abs_bbox:
+                            tx = abs_bbox["x"] + bbox["x"] + bbox["width"] / 2
+                            ty = abs_bbox["y"] + bbox["y"] + bbox["height"] / 2
+                            await _human_click(tx, ty)
+                            logger.info("Turnstile human click via %s", sel)
+                            await page.wait_for_timeout(5000)
+                            return
+                except Exception:
+                    pass
+        except Exception:
+            pass
+
+    # Fallback: click en el centro del iframe directamente
+    if iframe_el:
+        try:
+            bbox = await iframe_el.bounding_box()
+            if bbox:
+                await _human_click(
+                    bbox["x"] + bbox["width"] / 2,
+                    bbox["y"] + bbox["height"] / 2,
+                )
+                logger.info("Turnstile iframe center click")
+                await page.wait_for_timeout(5000)
+                return
+        except Exception as e:
+            logger.debug("Iframe center click failed: %s", e)
+
+    # Fallback: .cf-turnstile container
     try:
         cf_div = await page.query_selector(".cf-turnstile")
         if cf_div:
             bbox = await cf_div.bounding_box()
             if bbox:
-                await page.mouse.click(
+                await _human_click(
                     bbox["x"] + bbox["width"] / 2,
                     bbox["y"] + bbox["height"] / 2,
                 )
-                logger.info("Turnstile bbox click")
-                await page.wait_for_timeout(4000)
+                logger.info("Turnstile .cf-turnstile bbox click")
+                await page.wait_for_timeout(5000)
     except Exception as e:
         logger.debug("Bbox click: %s", e)
 

@@ -209,6 +209,7 @@ function SedesTab() {
       </div>
 
       <SedeModal
+        key={editing?.id ?? "new"}
         open={showModal}
         onClose={() => { setShowModal(false); setEditing(null); }}
         sede={editing}
