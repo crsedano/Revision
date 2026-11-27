@@ -334,7 +334,35 @@ async def _run_scrape(plate: str) -> bytes:
             captured_api.clear()
             captured_req.clear()
 
-    # ── Ruta completa: navegar + Turnstile ────────────────────────────────────
+    # ── Ruta sin Turnstile: submit inmediato (si el backend no valida el token) ──
+    context = await _new_context_with_cookies()
+    page = await context.new_page()
+    await _setup_network_intercept(page, captured_api, captured_req)
+    try:
+        await _navigate(page)
+        await _fill_plate(page, plate)
+        await _submit(page)
+        result = await _capture_result_quick(page, captured_api, timeout_ms=10000)
+        if result:
+            logger.info("Submit-without-Turnstile succeeded!")
+            _save_api_request(captured_req)
+            await _save_cf_cookies(context)
+            _schedule_prewarm(max(1, _PREWARM_POOL_SIZE - len(_prewarm_pool)))
+            return result
+        logger.info("No result without Turnstile — falling back to full Turnstile flow")
+    except Exception as e:
+        logger.debug("Submit-without-Turnstile failed: %s", e)
+    finally:
+        try:
+            await page.close()
+            await context.close()
+        except Exception:
+            pass
+
+    captured_api.clear()
+    captured_req.clear()
+
+    # ── Ruta completa: navegar + resolver Turnstile ───────────────────────────
     context = await _new_context_with_cookies()
     page = await context.new_page()
     await _setup_network_intercept(page, captured_api, captured_req)
@@ -348,9 +376,7 @@ async def _run_scrape(plate: str) -> bytes:
         result = await _capture_result(page, captured_api)
         _save_api_request(captured_req)
         await _save_cf_cookies(context)
-        # Reponer pool
-        needed = _PREWARM_POOL_SIZE - len(_prewarm_pool)
-        _schedule_prewarm(max(1, needed))
+        _schedule_prewarm(max(1, _PREWARM_POOL_SIZE - len(_prewarm_pool)))
         return result
     except Exception:
         await _invalidate_browser()
@@ -562,6 +588,17 @@ async def _submit(page: Page) -> None:
 
 
 # ── Result capture ────────────────────────────────────────────────────────────
+
+async def _capture_result_quick(page: Page, captured_api: list[bytes], timeout_ms: int = 10000) -> Optional[bytes]:
+    """Intento rápido: retorna None si no hay datos en timeout_ms."""
+    iterations = timeout_ms // 200
+    for _ in range(iterations):
+        result = _try_api_data(captured_api)
+        if result:
+            return result
+        await page.wait_for_timeout(200)
+    return None
+
 
 async def _capture_result(page: Page, captured_api: list[bytes]) -> bytes:
     logger.info("Waiting for result...")
