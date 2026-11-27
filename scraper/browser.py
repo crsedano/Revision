@@ -2,23 +2,29 @@
 Playwright automation for SUNARP consulta vehicular.
 
 Estrategia de velocidad:
-  - Browser persistente: evita relanzar Firefox (~5s ahorrados)
-  - Pre-warm: después de cada scrape, una nueva sesión navega SUNARP en background
-    y resuelve Turnstile. La siguiente búsqueda toma ~3-5s (solo fill + submit).
+  - Pool de 2 páginas pre-calentadas: primera búsqueda llega en ~3-5s.
+  - Cookies Cloudflare persistidas en disco: Turnstile se omite en sesiones
+    subsiguientes una vez que el navegador está "trusted".
+  - Polling cada 200ms (antes 500ms/1000ms).
+  - Pre-warm continuo: el pool se repone en background automáticamente.
 """
 import asyncio
 import base64
 import json
 import logging
+import os
+import random
 import sys
 from typing import Optional
 
 from camoufox.async_api import AsyncCamoufox
-from playwright.async_api import Page, Response, Error as PlaywrightError
+from playwright.async_api import Page, Response, BrowserContext, Error as PlaywrightError
 
 from config import settings
 
 logger = logging.getLogger(__name__)
+
+_CF_STORAGE_FILE = "/tmp/cf_storage_state.json"
 
 _PLATE_SELECTORS = [
     "input[formcontrolname*='placa' i]",
@@ -85,46 +91,81 @@ async def _invalidate_browser():
         _browser_obj = None
 
 
+# ── Cookie persistence ────────────────────────────────────────────────────────
+
+async def _save_cf_cookies(context: BrowserContext) -> None:
+    try:
+        state = await context.storage_state()
+        # Solo guardar si tiene cookies de Cloudflare
+        cf_cookies = [c for c in state.get("cookies", []) if "cloudflare" in c.get("domain", "").lower() or "cf_" in c.get("name", "")]
+        if cf_cookies or state.get("cookies"):
+            with open(_CF_STORAGE_FILE, "w") as f:
+                json.dump(state, f)
+            logger.info("CF cookies saved (%d cookies)", len(state.get("cookies", [])))
+    except Exception as e:
+        logger.debug("Cookie save failed: %s", e)
+
+
+async def _new_context_with_cookies() -> BrowserContext:
+    browser = await _get_browser()
+    if os.path.exists(_CF_STORAGE_FILE):
+        try:
+            ctx = await browser.new_context(storage_state=_CF_STORAGE_FILE)
+            logger.info("Context created with saved CF cookies")
+            return ctx
+        except Exception as e:
+            logger.debug("Failed to load saved cookies: %s", e)
+    return await browser.new_context()
+
+
 # ── Pre-warm pool ─────────────────────────────────────────────────────────────
+_PREWARM_POOL_SIZE = 2
+_PREWARM_MAX_AGE = 240.0   # 4 min — Turnstile token TTL ~300s
+
 _prewarm_lock = asyncio.Lock()
-_prewarm_page: Optional[Page] = None
-_prewarm_time: float = 0.0
-_PREWARM_MAX_AGE = 240.0  # 4 min — Turnstile token TTL ~300s
+_prewarm_pool: list[tuple[Page, float]] = []   # (page, timestamp)
+_prewarm_running = 0                           # tasks currently pre-warming
 
 
 async def _get_prewarm_page() -> Optional[Page]:
-    global _prewarm_page, _prewarm_time
+    global _prewarm_pool
     async with _prewarm_lock:
-        if _prewarm_page is None:
-            return None
-        loop = asyncio.get_event_loop()
-        age = loop.time() - _prewarm_time
-        if age > _PREWARM_MAX_AGE:
-            logger.info("Pre-warm expired (age=%.0fs)", age)
+        now = asyncio.get_event_loop().time()
+        # Descartar expiradas
+        fresh = [(p, ts) for p, ts in _prewarm_pool if now - ts <= _PREWARM_MAX_AGE]
+        expired = [(p, ts) for p, ts in _prewarm_pool if now - ts > _PREWARM_MAX_AGE]
+        for page, _ in expired:
             try:
-                await _prewarm_page.close()
+                await page.close()
             except Exception:
                 pass
-            _prewarm_page = None
+        _prewarm_pool = fresh
+        if not _prewarm_pool:
             return None
-        page = _prewarm_page
-        _prewarm_page = None
-        logger.info("Pre-warm page consumed (age=%.0fs)", age)
+        page, ts = _prewarm_pool.pop(0)
+        logger.info("Pre-warm consumed (age=%.0fs, pool=%d left)", now - ts, len(_prewarm_pool))
         return page
 
 
 async def _prewarm_sunarp() -> None:
-    """Background: navegar SUNARP + resolver Turnstile, dejar página lista."""
-    global _prewarm_page, _prewarm_time
-    logger.info("Pre-warm: starting")
+    """Background: navegar SUNARP + resolver Turnstile, añadir al pool."""
+    global _prewarm_running
+
+    async with _prewarm_lock:
+        pool_size = len(_prewarm_pool)
+        if pool_size + _prewarm_running >= _PREWARM_POOL_SIZE:
+            return
+        _prewarm_running += 1
+
+    logger.info("Pre-warm: starting (pool=%d)", len(_prewarm_pool))
     try:
-        browser = await _get_browser()
-        page = await browser.new_page()
+        context = await _new_context_with_cookies()
+        page = await context.new_page()
 
         await page.goto(settings.sunarp_url, wait_until="domcontentloaded", timeout=30000)
-        await page.wait_for_timeout(1000)
+        await page.wait_for_timeout(2000)
 
-        # Escribir placa dummy dispara la carga lazy de Turnstile (igual que scrape real)
+        # Disparar carga lazy de Turnstile con placa dummy
         try:
             input_el = await _find_element_optional(page, _PLATE_SELECTORS)
             if input_el:
@@ -136,26 +177,31 @@ async def _prewarm_sunarp() -> None:
             pass
 
         resolved = await _wait_for_turnstile(page)
+        if resolved:
+            await _save_cf_cookies(context)
 
         async with _prewarm_lock:
-            if _prewarm_page is not None:
-                try:
-                    await _prewarm_page.close()
-                except Exception:
-                    pass
             if resolved:
-                _prewarm_page = page
-                _prewarm_time = asyncio.get_event_loop().time()
-                logger.info("Pre-warm: ready")
+                _prewarm_pool.append((page, asyncio.get_event_loop().time()))
+                logger.info("Pre-warm: ready (pool=%d)", len(_prewarm_pool))
             else:
                 try:
                     await page.close()
+                    await context.close()
                 except Exception:
                     pass
-                _prewarm_page = None
                 logger.warning("Pre-warm: Turnstile not resolved")
     except Exception as e:
         logger.warning("Pre-warm failed: %s", e)
+    finally:
+        async with _prewarm_lock:
+            _prewarm_running -= 1
+
+
+def _schedule_prewarm(n: int = 1) -> None:
+    """Agenda N pre-warms en background."""
+    for _ in range(n):
+        asyncio.create_task(_prewarm_sunarp())
 
 
 # ── API request cache ─────────────────────────────────────────────────────────
@@ -209,7 +255,16 @@ async def _run_scrape(plate: str) -> bytes:
             await _submit(page)
             result = await _capture_result(page, captured_api)
             _save_api_request(captured_req)
-            asyncio.create_task(_prewarm_sunarp())   # preparar para siguiente
+            context = page.context
+            await _save_cf_cookies(context)
+            try:
+                await page.close()
+                await context.close()
+            except Exception:
+                pass
+            # Reponer pool
+            needed = _PREWARM_POOL_SIZE - len(_prewarm_pool)
+            _schedule_prewarm(max(1, needed))
             return result
         except Exception as exc:
             logger.warning("Pre-warmed page failed (%s) — full scrape fallback", exc)
@@ -221,8 +276,8 @@ async def _run_scrape(plate: str) -> bytes:
             captured_req.clear()
 
     # ── Ruta completa: navegar + Turnstile ────────────────────────────────────
-    browser = await _get_browser()
-    page = await browser.new_page()
+    context = await _new_context_with_cookies()
+    page = await context.new_page()
     await _setup_network_intercept(page, captured_api, captured_req)
     try:
         await _navigate(page)
@@ -233,7 +288,10 @@ async def _run_scrape(plate: str) -> bytes:
         await _submit(page)
         result = await _capture_result(page, captured_api)
         _save_api_request(captured_req)
-        asyncio.create_task(_prewarm_sunarp())       # preparar para siguiente
+        await _save_cf_cookies(context)
+        # Reponer pool
+        needed = _PREWARM_POOL_SIZE - len(_prewarm_pool)
+        _schedule_prewarm(max(1, needed))
         return result
     except Exception:
         await _invalidate_browser()
@@ -241,6 +299,7 @@ async def _run_scrape(plate: str) -> bytes:
     finally:
         try:
             await page.close()
+            await context.close()
         except Exception:
             pass
 
@@ -280,25 +339,26 @@ async def _setup_network_intercept(
 async def _navigate(page: Page) -> None:
     logger.debug("Navigating to SUNARP")
     await page.goto(settings.sunarp_url, wait_until="domcontentloaded", timeout=30000)
-    await page.wait_for_timeout(3000)
+    await page.wait_for_timeout(2000)
 
 
 async def _fill_plate(page: Page, plate: str) -> None:
     input_el = await _find_element(page, _PLATE_SELECTORS, "plate input")
     await input_el.click()
-    await page.wait_for_timeout(200)
+    await page.wait_for_timeout(150)
     await input_el.fill("")
-    await input_el.type(plate, delay=50)
+    await input_el.type(plate, delay=40)
     logger.debug("Plate filled: %s", plate)
 
 
 async def _wait_for_turnstile(page: Page) -> bool:
     """Espera resolución automática de Turnstile. Retorna True si token obtenido."""
     logger.debug("Waiting for Turnstile iframe...")
-    await page.wait_for_timeout(1000)
+    await page.wait_for_timeout(800)
 
-    deadline = 20000
-    poll = 500
+    # Buscar iframe Turnstile
+    deadline = 15000
+    poll = 300
     elapsed = 0
     turnstile_frame = None
     while elapsed < deadline:
@@ -317,13 +377,15 @@ async def _wait_for_turnstile(page: Page) -> bool:
 
     logger.info("Turnstile frame found: %s", turnstile_frame.url[:80])
 
-    token = await _poll_for_token(page, timeout_ms=25000)
+    # Esperar auto-resolución
+    token = await _poll_for_token(page, timeout_ms=20000)
     if token:
         logger.info("Turnstile auto-resolved (token len=%d)", len(token))
         return True
 
+    # Click manual en el widget
     logger.debug("Token not auto-generated, attempting click")
-    await _try_click_turnstile(page, turnstile_frame)
+    await _try_click_turnstile(page)
 
     token = await _poll_for_token(page, timeout_ms=20000)
     if token:
@@ -336,15 +398,13 @@ async def _wait_for_turnstile(page: Page) -> bool:
 
 
 async def _poll_for_token(page: Page, timeout_ms: int) -> Optional[str]:
-    poll = 500
+    poll = 200
     elapsed = 0
     while elapsed < timeout_ms:
         token = await page.evaluate(
             """() => {
-                // Selector estándar Turnstile
                 const el = document.querySelector('input[id^="cf-chl-widget"][id$="_response"]');
                 if (el && el.value && el.value.length > 10) return el.value;
-                // Selector alternativo (nombre del input varía según versión)
                 const all = document.querySelectorAll('input[name="cf-turnstile-response"]');
                 for (const inp of all) {
                     if (inp.value && inp.value.length > 10) return inp.value;
@@ -359,24 +419,20 @@ async def _poll_for_token(page: Page, timeout_ms: int) -> Optional[str]:
     return None
 
 
-async def _try_click_turnstile(page: Page, frame) -> None:
-    import random
-
+async def _try_click_turnstile(page: Page) -> None:
     async def _human_click(x: float, y: float) -> None:
-        """Move mouse naturally toward target, then click."""
-        cx, cy = x - 80 + random.uniform(-20, 20), y - 30 + random.uniform(-10, 10)
+        cx = x - 80 + random.uniform(-20, 20)
+        cy = y - 30 + random.uniform(-10, 10)
         await page.mouse.move(cx, cy)
-        await page.wait_for_timeout(random.randint(100, 250))
+        await page.wait_for_timeout(random.randint(80, 200))
         await page.mouse.move(x + random.uniform(-3, 3), y + random.uniform(-3, 3))
-        await page.wait_for_timeout(random.randint(50, 120))
+        await page.wait_for_timeout(random.randint(40, 100))
         await page.mouse.click(x, y)
 
-    # Buscar el iframe Turnstile con múltiples selectores de src
     iframe_selectors = [
         "iframe[src*='challenges.cloudflare.com']",
         "iframe[src*='cloudflare.com/cdn-cgi/challenge-platform']",
         "iframe[title*='Widget containing a Cloudflare']",
-        "iframe[title*='turnstile']",
     ]
     iframe_el = None
     for sel in iframe_selectors:
@@ -387,30 +443,29 @@ async def _try_click_turnstile(page: Page, frame) -> None:
         except Exception:
             pass
 
-    # Click dentro del iframe via frame_locator
     if iframe_el:
+        # Click usando coordenadas absolutas (iframe bbox + elemento interno bbox)
         try:
             fl = page.frame_locator(iframe_selectors[0])
             for sel in [".ctp-checkbox-label", ".cb-lb", "input[type='checkbox']", "label", "body"]:
                 try:
                     loc = fl.locator(sel)
-                    bbox = await loc.bounding_box(timeout=3000)
-                    if bbox:
+                    inner_bbox = await loc.bounding_box(timeout=3000)
+                    if inner_bbox:
                         abs_bbox = await iframe_el.bounding_box()
                         if abs_bbox:
-                            tx = abs_bbox["x"] + bbox["x"] + bbox["width"] / 2
-                            ty = abs_bbox["y"] + bbox["y"] + bbox["height"] / 2
+                            tx = abs_bbox["x"] + inner_bbox["x"] + inner_bbox["width"] / 2
+                            ty = abs_bbox["y"] + inner_bbox["y"] + inner_bbox["height"] / 2
                             await _human_click(tx, ty)
                             logger.info("Turnstile human click via %s", sel)
-                            await page.wait_for_timeout(5000)
+                            await page.wait_for_timeout(4000)
                             return
                 except Exception:
                     pass
         except Exception:
             pass
 
-    # Fallback: click en el centro del iframe directamente
-    if iframe_el:
+        # Fallback: click centro del iframe
         try:
             bbox = await iframe_el.bounding_box()
             if bbox:
@@ -419,10 +474,10 @@ async def _try_click_turnstile(page: Page, frame) -> None:
                     bbox["y"] + bbox["height"] / 2,
                 )
                 logger.info("Turnstile iframe center click")
-                await page.wait_for_timeout(5000)
+                await page.wait_for_timeout(4000)
                 return
         except Exception as e:
-            logger.debug("Iframe center click failed: %s", e)
+            logger.debug("Iframe center click: %s", e)
 
     # Fallback: .cf-turnstile container
     try:
@@ -435,7 +490,7 @@ async def _try_click_turnstile(page: Page, frame) -> None:
                     bbox["y"] + bbox["height"] / 2,
                 )
                 logger.info("Turnstile .cf-turnstile bbox click")
-                await page.wait_for_timeout(5000)
+                await page.wait_for_timeout(4000)
     except Exception as e:
         logger.debug("Bbox click: %s", e)
 
@@ -444,20 +499,21 @@ async def _submit(page: Page) -> None:
     btn = await _find_element(page, _SUBMIT_SELECTORS, "submit button")
     await btn.click()
     logger.info("Form submitted")
-    await page.wait_for_timeout(500)
+    await page.wait_for_timeout(300)
 
 
 # ── Result capture ────────────────────────────────────────────────────────────
 
 async def _capture_result(page: Page, captured_api: list[bytes]) -> bytes:
     logger.info("Waiting for result...")
-    for _ in range(30):
+    # Poll cada 200ms hasta 25s
+    for _ in range(125):
         result = _try_api_data(captured_api)
         if result:
             return result
-        await page.wait_for_timeout(1000)
+        await page.wait_for_timeout(200)
 
-    logger.warning("No API data after 30s — falling back to screenshot")
+    logger.warning("No API data after 25s — falling back to screenshot")
     return await _screenshot_result_area(page)
 
 
@@ -476,7 +532,7 @@ def _try_api_data(captured_api: list[bytes]) -> Optional[bytes]:
 
 async def _screenshot_result_area(page: Page) -> bytes:
     await page.evaluate("window.scrollTo(0, document.body.scrollHeight / 3)")
-    await page.wait_for_timeout(500)
+    await page.wait_for_timeout(400)
 
     result_el = await _find_element_optional(page, [
         "nz-table", ".ant-table-wrapper", ".ant-card-body:last-of-type",
