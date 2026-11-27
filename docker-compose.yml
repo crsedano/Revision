@@ -47,10 +47,25 @@ services:
     restart: unless-stopped
     ports:
       - "80:80"
+      - "443:443"
+    volumes:
+      - ./ssl/certs:/etc/letsencrypt:ro          # certificados Let's Encrypt
+      - ./ssl/webroot:/var/www/certbot:ro         # challenge ACME
+      - ./frontend/nginx.conf:/etc/nginx/conf.d/default.conf:ro
     depends_on:
       - backend
     networks:
       - rtv_net
+
+  # ── Certbot (renovación automática) ──────────────────────────────────────────
+  certbot:
+    image: certbot/certbot:latest
+    container_name: rtv_certbot
+    volumes:
+      - ./ssl/certs:/etc/letsencrypt
+      - ./ssl/webroot:/var/www/certbot
+    entrypoint: /bin/sh -c "trap exit TERM; while :; do certbot renew --webroot -w /var/www/certbot --quiet; sleep 12h & wait $${!}; done"
+    profiles: ["ssl"]
 
   # ── Backup bajo demanda ───────────────────────────────────────────────────────
   # Uso: docker compose --profile backup run --rm backup
