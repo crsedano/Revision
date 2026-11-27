@@ -1,0 +1,35 @@
+# Web
+fastapi==0.115.5
+uvicorn[standard]==0.32.1
+python-multipart==0.0.20
+
+# Database
+sqlalchemy>=2.0
+alembic
+psycopg2-binary
+
+# Auth
+python-jose[cryptography]
+passlib[bcrypt]
+
+# PDF / Excel
+reportlab
+openpyxl
+
+# Browser automation
+playwright>=1.50,<1.63
+camoufox[geoip]==0.5.9
+
+# OCR
+pytesseract==0.3.13
+Pillow==11.0.0
+
+# Rate limiting
+slowapi==0.1.9
+
+# Config / utils
+python-dotenv==1.0.1
+pydantic[email]>=2.10.1
+pydantic-settings>=2.6.1
+httpx==0.28.0
+cachetools==5.5.0

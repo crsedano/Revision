@@ -1,0 +1,85 @@
+services:
+
+  # ── PostgreSQL 16 ────────────────────────────────────────────────────────────
+  db:
+    image: postgres:16-alpine
+    container_name: rtv_postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: rtv
+      POSTGRES_PASSWORD: u5Dcm65t4xIMb7XQHMKm
+      POSTGRES_DB: rtv_centro
+    volumes:
+      - pgdata:/var/lib/postgresql/data   # datos persistentes
+      - ./backups:/backups                # directorio host para pg_dump
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U rtv -d rtv_centro"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+    networks:
+      - rtv_net
+
+  # ── FastAPI backend ──────────────────────────────────────────────────────────
+  backend:
+    build: .
+    container_name: rtv_backend
+    restart: unless-stopped
+    env_file: .env
+    environment:
+      # Sobreescribe DATABASE_URL del .env para usar hostname del contenedor
+      DATABASE_URL: postgresql+psycopg2://rtv:u5Dcm65t4xIMb7XQHMKm@db:5432/rtv_centro
+      BROWSER_HEADLESS: "virtual"
+      COOKIE_SECURE: "true"
+    # SYS_ADMIN permite a Firefox crear user namespaces para su sandbox interno
+    cap_add:
+      - SYS_ADMIN
+    depends_on:
+      db:
+        condition: service_healthy
+    networks:
+      - rtv_net
+
+  # ── Frontend React + Nginx (proxy incluido) ──────────────────────────────────
+  frontend:
+    build: ./frontend
+    container_name: rtv_frontend
+    restart: unless-stopped
+    ports:
+      - "80:80"
+    depends_on:
+      - backend
+    networks:
+      - rtv_net
+
+  # ── Backup bajo demanda ───────────────────────────────────────────────────────
+  # Uso: docker compose --profile backup run --rm backup
+  backup:
+    image: postgres:16-alpine
+    container_name: rtv_backup
+    profiles: ["backup"]
+    environment:
+      PGPASSWORD: rtv_secret
+    volumes:
+      - ./backups:/backups
+    entrypoint:
+      - /bin/sh
+      - -c
+      - |
+        FNAME="/backups/backup_$$(date +%Y%m%d_%H%M%S).sql"
+        pg_dump -h db -U rtv rtv_centro > "$$FNAME"
+        echo "Backup guardado: $$FNAME"
+    depends_on:
+      - db
+    networks:
+      - rtv_net
+
+networks:
+  rtv_net:
+    driver: bridge
+
+volumes:
+  pgdata:
+    # Datos PostgreSQL — respaldar este volumen para recuperación completa
+    # docker run --rm -v rtv_centro_pgdata:/data -v $(pwd)/backups:/backup \
+    #   alpine tar czf /backup/pgdata_$(date +%Y%m%d).tar.gz -C /data .
