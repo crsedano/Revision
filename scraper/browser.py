@@ -17,10 +17,13 @@ import random
 import sys
 from typing import Optional
 
+import httpx
 from camoufox.async_api import AsyncCamoufox
 from playwright.async_api import Page, Response, BrowserContext, Error as PlaywrightError
 
 from config import settings
+
+_FLARESOLVERR_URL = "http://flaresolverr:8191/v1"
 
 logger = logging.getLogger(__name__)
 
@@ -106,8 +109,52 @@ async def _save_cf_cookies(context: BrowserContext) -> None:
         logger.debug("Cookie save failed: %s", e)
 
 
+async def _get_flaresolverr_cookies() -> list[dict]:
+    """Llama a FlareSolverr para resolver el challenge Cloudflare y obtener cookies."""
+    try:
+        async with httpx.AsyncClient(timeout=90.0) as client:
+            resp = await client.post(
+                _FLARESOLVERR_URL,
+                json={
+                    "cmd": "request.get",
+                    "url": settings.sunarp_url,
+                    "maxTimeout": 60000,
+                },
+            )
+            if resp.status_code == 200:
+                data = resp.json()
+                if data.get("status") == "ok":
+                    cookies = data.get("solution", {}).get("cookies", [])
+                    logger.info("FlareSolverr: %d cookies obtained", len(cookies))
+                    return cookies
+                logger.warning("FlareSolverr status: %s — %s", data.get("status"), data.get("message", "")[:200])
+    except Exception as e:
+        logger.warning("FlareSolverr unreachable: %s", e)
+    return []
+
+
+def _fs_cookies_to_playwright(cookies: list[dict]) -> list[dict]:
+    """Convierte cookies de FlareSolverr al formato de Playwright."""
+    result = []
+    for c in cookies:
+        entry: dict = {
+            "name": c.get("name", ""),
+            "value": c.get("value", ""),
+            "domain": c.get("domain", ""),
+            "path": c.get("path", "/"),
+            "httpOnly": c.get("httpOnly", False),
+            "secure": c.get("secure", False),
+        }
+        if c.get("sameSite"):
+            entry["sameSite"] = c["sameSite"]
+        result.append(entry)
+    return result
+
+
 async def _new_context_with_cookies() -> BrowserContext:
     browser = await _get_browser()
+
+    # 1. Intentar cookies guardadas en disco (más rápido)
     if os.path.exists(_CF_STORAGE_FILE):
         try:
             ctx = await browser.new_context(storage_state=_CF_STORAGE_FILE)
@@ -115,7 +162,19 @@ async def _new_context_with_cookies() -> BrowserContext:
             return ctx
         except Exception as e:
             logger.debug("Failed to load saved cookies: %s", e)
-    return await browser.new_context()
+
+    # 2. Pedir cookies frescas a FlareSolverr
+    fs_cookies = await _get_flaresolverr_cookies()
+    ctx = await browser.new_context()
+    if fs_cookies:
+        try:
+            pw_cookies = _fs_cookies_to_playwright(fs_cookies)
+            await ctx.add_cookies(pw_cookies)
+            logger.info("FlareSolverr cookies injected into context")
+        except Exception as e:
+            logger.warning("Cookie injection failed: %s", e)
+
+    return ctx
 
 
 # ── Pre-warm pool ─────────────────────────────────────────────────────────────

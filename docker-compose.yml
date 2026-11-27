@@ -57,6 +57,17 @@ services:
     networks:
       - rtv_net
 
+  # ── FlareSolverr (bypass Cloudflare Turnstile) ───────────────────────────────
+  flaresolverr:
+    image: ghcr.io/flaresolverr/flaresolverr:latest
+    container_name: rtv_flaresolverr
+    restart: unless-stopped
+    environment:
+      - LOG_LEVEL=info
+      - TZ=America/Lima
+    networks:
+      - rtv_net
+
   # ── Certbot (renovación automática) ──────────────────────────────────────────
   certbot:
     image: certbot/certbot:latest
