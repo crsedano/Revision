@@ -280,7 +280,7 @@ async def _setup_network_intercept(
 async def _navigate(page: Page) -> None:
     logger.debug("Navigating to SUNARP")
     await page.goto(settings.sunarp_url, wait_until="domcontentloaded", timeout=30000)
-    await page.wait_for_timeout(1500)
+    await page.wait_for_timeout(3000)
 
 
 async def _fill_plate(page: Page, plate: str) -> None:
@@ -317,7 +317,7 @@ async def _wait_for_turnstile(page: Page) -> bool:
 
     logger.info("Turnstile frame found: %s", turnstile_frame.url[:80])
 
-    token = await _poll_for_token(page, timeout_ms=12000)
+    token = await _poll_for_token(page, timeout_ms=25000)
     if token:
         logger.info("Turnstile auto-resolved (token len=%d)", len(token))
         return True
@@ -325,7 +325,7 @@ async def _wait_for_turnstile(page: Page) -> bool:
     logger.debug("Token not auto-generated, attempting click")
     await _try_click_turnstile(page, turnstile_frame)
 
-    token = await _poll_for_token(page, timeout_ms=8000)
+    token = await _poll_for_token(page, timeout_ms=20000)
     if token:
         logger.info("Turnstile resolved after click (token len=%d)", len(token))
         return True
@@ -341,8 +341,14 @@ async def _poll_for_token(page: Page, timeout_ms: int) -> Optional[str]:
     while elapsed < timeout_ms:
         token = await page.evaluate(
             """() => {
+                // Selector estándar Turnstile
                 const el = document.querySelector('input[id^="cf-chl-widget"][id$="_response"]');
                 if (el && el.value && el.value.length > 10) return el.value;
+                // Selector alternativo (nombre del input varía según versión)
+                const all = document.querySelectorAll('input[name="cf-turnstile-response"]');
+                for (const inp of all) {
+                    if (inp.value && inp.value.length > 10) return inp.value;
+                }
                 return null;
             }"""
         )
